@@ -179,7 +179,9 @@ class FinishedTransformer:
             on=['userid', 'task_id'], 
             how='left'
         )
-                       
+        
+        merged['score'] = merged['final_grade'].round(1).combine_first(merged['score'])
+              
         return merged[['userid', 'task_id', 'completion_time', 'type', 'score']]
 
 
@@ -253,8 +255,11 @@ class AttemptedTransformer():
         return attempts
         
     def _process_hotspot_attempts(self, hotspot_df):
-        # Uses the shared utility function!
         hs_processed = calculate_true_hotspot_scores(hotspot_df)
+        hs_processed = hs_processed.rename(columns={
+            'attempt_end_time': 'timecreated',  # or 'attempt_start_time' if you prefer start of attempt
+            'final_grade': 'result',
+            })
         if not hs_processed.empty:
             hs_processed['response'] = ""
             hs_processed['correct_responses_pattern'] = ""

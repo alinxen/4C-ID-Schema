@@ -1,629 +1,1106 @@
-# Cypher Query Library
+# Cypher Query Library (Aligned to competence_questions_backup.csv and real 4C/ID schema.py)
 queries:
   - id: "1.01"
-    note: "This CQ can also be used for Procedural Information, Supportive Information or Part-Task-Practice"
+    note: "This CQ can also be adapted for Part-Task Practice (using COMPLETED instead of FINISHED). Procedural and Supportive Information have no completion edge in this schema."
     query: |
+      MATCH (all_t:Learning_Task)
+      WITH count(DISTINCT all_t) AS total_tasks
       MATCH (s:Student)
       OPTIONAL MATCH (s)-[:FINISHED]->(t:Learning_Task)
-      WITH s, count(DISTINCT t) as completed_tasks
-      MATCH (all_t:Learning_Task)
-      WITH s, completed_tasks, count(DISTINCT all_t) as total_tasks
-      RETURN s.student_id, (toFloat(completed_tasks) / total_tasks) * 100 AS task_completion_percentage
+      WITH s, count(DISTINCT t) AS completed_tasks, total_tasks
+      RETURN s.student_id AS student_id,
+             CASE WHEN total_tasks > 0 THEN round((toFloat(completed_tasks) / total_tasks) * 100, 2) ELSE 0.0 END AS task_completion_percentage
+      ORDER BY task_completion_percentage DESC
 
   - id: "1.02"
-    note: "Sums up the total number of students that have skipped to results"
+    answerable: false
+    note: "Not directly answerable with the current schema: fine-grained UI events (viewing or revealing a task result/solution without submitting an attempt) are not modeled. The original query used FINISHED without ATTEMPTED as a proxy, which measures marking a task completed without an attempt (already covered by CQ 3.09) rather than viewing results."
     query: |
-      MATCH (s:Student)-[f:FINISHED]->(t:Learning_Task)
-      WHERE NOT (s)-[:ATTEMPTED]->(t)
-      RETURN count(DISTINCT s) AS students_skipping_to_results
+      RETURN "Not answerable with current schema" AS status,
+             "Fine-grained UI interactions (looking directly at task results or revealing solutions without submitting an attempt) are not represented in the graph." AS reason
 
   - id: "1.03"
+    note: "Operationalizes 'work on' by separating tasks opened during a session (TACKLED), attempted (ATTEMPTED), and completed (FINISHED) per student."
     query: |
-      MATCH (s:Student)-[:ATTEMPTED]->(t:Learning_Task)
-      RETURN s.student_id, s.username, collect(DISTINCT t.task_id) AS worked_tasks
+      MATCH (s:Student)
+      OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[:TACKLED]->(opened:Learning_Task)
+      WITH s, collect(DISTINCT opened.task_id) AS opened_tasks
+      OPTIONAL MATCH (s)-[:ATTEMPTED]->(attempted:Learning_Task)
+      WITH s, opened_tasks, collect(DISTINCT attempted.task_id) AS attempted_tasks
+      OPTIONAL MATCH (s)-[:FINISHED]->(completed:Learning_Task)
+      RETURN s.student_id AS student_id,
+             opened_tasks,
+             attempted_tasks,
+             collect(DISTINCT completed.task_id) AS completed_tasks
+      ORDER BY student_id ASC
 
   - id: "1.04"
-    note: "ATTEMPTED includes a boolean to indicate success or failure"
+    note: "Counts total, passed, and failed ATTEMPTED relationships per learning task."
     query: |
       MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)
-      RETURN t.task_id, t.task_title,
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
              count(a) AS total_attempts,
-             sum(CASE WHEN a.passed = true THEN 1 ELSE 0 END) AS successful_attempts,
-             sum(CASE WHEN a.passed = false THEN 1 ELSE 0 END) AS unsuccessful_attempts
+             sum(CASE WHEN a.passed THEN 1 ELSE 0 END) AS successful_attempts,
+             sum(CASE WHEN NOT a.passed THEN 1 ELSE 0 END) AS unsuccessful_attempts
       ORDER BY total_attempts DESC
 
   - id: "1.05"
-    note: "Also identfies learning tasks with the best average_score"
+    note: "Operationalizes 'all students perform poorly' as tasks with zero passed attempts or an average relative score below 50% of max_points."
     query: |
       MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)
-      WITH t.task_id AS task_id, t.task_title AS task_title, avg(a.score) AS average_score
-      RETURN task_id, task_title, average_score
-      ORDER BY average_score ASC
+      WITH t,
+           count(a) AS total_attempts,
+           sum(CASE WHEN a.passed THEN 1 ELSE 0 END) AS successful_attempts,
+           avg(a.score) AS average_score,
+           avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END) AS avg_relative_score_pct
+      WHERE successful_attempts = 0 OR avg_relative_score_pct < 50.0
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             t.max_points AS max_points,
+             total_attempts,
+             successful_attempts,
+             round(average_score, 2) AS average_score,
+             round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+      ORDER BY avg_relative_score_pct ASC
 
   - id: "1.06"
+    note: "Partly answerable: ATTEMPTED stores raw student_response strings rather than categorized error types or misconceptions. Operationalizes 'poor results' as tasks with an average relative score below 50% of max_points and lists the most frequent non-empty incorrect responses (excluding blank/unlogged responses). Delimiter-only H5P responses (e.g., [,][,]) are treated as empty."
     query: |
-      MATCH ()-[a:ATTEMPTED {passed: false}]->(t:Learning_Task)
-      RETURN t.task_id, t.task_title, a.correct_response, a.student_response, count(*) AS frequency
+      MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)
+      WITH t,
+           avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END) AS avg_relative_score_pct
+      WHERE avg_relative_score_pct < 50.0
+      MATCH ()-[fa:ATTEMPTED {passed: false}]->(t)
+      WHERE fa.student_response IS NOT NULL AND trim(toString(fa.student_response)) <> ""
+        AND replace(trim(toString(fa.student_response)), '[,]', '') <> ""
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             round(avg_relative_score_pct, 2) AS avg_relative_score_pct,
+             fa.correct_response AS correct_response,
+             fa.student_response AS incorrect_response,
+             count(fa) AS frequency
       ORDER BY frequency DESC
 
   - id: "1.07"
+    note: "Operationalizes 'a large proportion' as >= 50% of attempting students and 'same mistakes' as identical non-empty incorrect student_response strings (excluding blank/unlogged responses). Delimiter-only H5P responses (e.g., [,][,]) are treated as empty."
     query: |
-      MATCH (s:Student)-[a:ATTEMPTED {passed: false}]->(t:Learning_Task)
-      RETURN t.task_id, a.student_response, count(DISTINCT s.student_id) AS distinct_students_making_error
-      ORDER BY distinct_students_making_error DESC
+      MATCH (s:Student)-[:ATTEMPTED]->(t:Learning_Task)
+      WITH t, count(DISTINCT s) AS attempting_students
+      MATCH (fs:Student)-[fa:ATTEMPTED {passed: false}]->(t)
+      WHERE fa.student_response IS NOT NULL AND trim(toString(fa.student_response)) <> ""
+        AND replace(trim(toString(fa.student_response)), '[,]', '') <> ""
+      WITH t, attempting_students, fa.student_response AS incorrect_response, count(DISTINCT fs) AS students_making_error
+      WITH t, attempting_students, incorrect_response, students_making_error,
+           (toFloat(students_making_error) / attempting_students) * 100 AS error_student_percentage
+      WHERE error_student_percentage >= 50.0
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             incorrect_response,
+             students_making_error,
+             attempting_students,
+             round(error_student_percentage, 2) AS error_student_percentage
+      ORDER BY error_student_percentage DESC, students_making_error DESC
 
   - id: "1.08"
+    note: "Maps 'question types' to Learning_Task.task_type and compares performance using both pass rate and relative score (% of max_points)."
     query: |
       MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)
-      RETURN t.task_type, avg(a.score) AS average_score, count(a) AS total_attempts
-      ORDER BY average_score ASC
+      RETURN t.task_type AS task_type,
+             count(a) AS total_attempts,
+             round(avg(a.score), 2) AS average_score,
+             round(avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct,
+             round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage
+      ORDER BY pass_rate_percentage ASC
 
   - id: "1.09"
-    note: "Can also be applied to Procedural Information"
+    note: "Checks Supportive Information linked directly (REFERENCES) or via the parent Task_Class (GROUPS + PROVIDES), defining 'read beforehand' as a REVIEWED edge with start_time < attempt timestamp. Can be adapted to Procedural Information (CUES / OFFERS + CONSULTED)."
     query: |
-      MATCH (s:Student)-[:STUDIED]->(ls1:Learning_Session)-[rev:REVIEWED]->(si:Supportive_Information)<-[:REFERENCES]-(t:Learning_Task)
-      MATCH (s)-[a:ATTEMPTED]->(t)
-      WHERE ls1.start_time < a.timestamp
-      RETURN t.task_id, avg(toInteger(a.passed)) AS success_rate_with_prep
+      MATCH (s:Student)-[a:ATTEMPTED]->(t:Learning_Task)
+      OPTIONAL MATCH (t)-[:REFERENCES]->(si_direct:Supportive_Information)
+      OPTIONAL MATCH (tc:Task_Class)-[:GROUPS]->(t)
+      OPTIONAL MATCH (tc)-[:PROVIDES]->(si_class:Supportive_Information)
+      WITH s, a, t,
+           [x IN collect(DISTINCT si_direct) + collect(DISTINCT si_class) WHERE x IS NOT NULL] AS linked_sis
+      WHERE size(linked_sis) > 0
+      WITH t, a,
+           EXISTS {
+             MATCH (s)-[:STUDIED]->(:Learning_Session)-[rev:REVIEWED]->(si:Supportive_Information)
+             WHERE si IN linked_sis
+               AND datetime(replace(toString(rev.start_time), ' ', 'T')) < datetime(replace(toString(a.timestamp), ' ', 'T'))
+           } AS reviewed_beforehand
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             sum(CASE WHEN reviewed_beforehand THEN 1 ELSE 0 END) AS attempts_with_si,
+             round(avg(CASE WHEN reviewed_beforehand THEN (CASE WHEN a.passed THEN 100.0 ELSE 0.0 END) ELSE NULL END), 2) AS pass_rate_with_si_pct,
+             sum(CASE WHEN NOT reviewed_beforehand THEN 1 ELSE 0 END) AS attempts_without_si,
+             round(avg(CASE WHEN NOT reviewed_beforehand THEN (CASE WHEN a.passed THEN 100.0 ELSE 0.0 END) ELSE NULL END), 2) AS pass_rate_without_si_pct
+      ORDER BY task_id ASC
 
   - id: "1.10"
+    note: "Operationalizes 'successfully taught' via pass rates and average relative scores across associated Learning_Tasks, aggregated separately for Competences, Skills, and Knowledge elements to avoid Cartesian multiplication."
     query: |
-      MATCH ()-[a:ATTEMPTED {passed: true}]->(t:Learning_Task)
-      OPTIONAL MATCH (t)-[:DEVELOPS]->(c:Competence)
-      OPTIONAL MATCH (t)-[:PRACTICES]->(s:Skill)
-      OPTIONAL MATCH (t)-[:APPLIES]->(k:Knowledge)
-      RETURN c.competence_title AS Competence,
-             s.skill_title AS Skill,
-             k.knowledge_title AS Knowledge,
-             count(a) AS successful_attempts
-      ORDER BY successful_attempts DESC
+      CALL () {
+        MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)-[:DEVELOPS]->(c:Competence)
+        RETURN "Competence" AS element_type, c.competence_id AS element_id, c.competence_title AS element_title,
+               count(a) AS total_attempts,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage,
+               round(avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)-[:PRACTICES]->(sk:Skill)
+        RETURN "Skill" AS element_type, sk.skill_id AS element_id, sk.skill_title AS element_title,
+               count(a) AS total_attempts,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage,
+               round(avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)-[:APPLIES]->(k:Knowledge)
+        RETURN "Knowledge" AS element_type, k.knowledge_id AS element_id, k.knowledge_title AS element_title,
+               count(a) AS total_attempts,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage,
+               round(avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct
+      }
+      RETURN element_type, element_id, element_title, total_attempts, pass_rate_percentage, avg_relative_score_pct
+      ORDER BY element_type ASC, pass_rate_percentage DESC, avg_relative_score_pct DESC
 
   - id: "1.11"
-    note: "Can also be applied to Procedural Information. Time is in seconds."
+    note: "Operationalizes 'temporal proximity' as review within the same Learning_Session (percentage of sessions) plus the average time gap in seconds. Includes Supportive Information linked directly (REFERENCES) or via the parent Task_Class (GROUPS + PROVIDES)."
     query: |
-      MATCH (ls:Learning_Session)-[tac:TACKLED]->(t:Learning_Task)-[:REFERENCES]->(si:Supportive_Information)
-      MATCH (ls)-[rev:REVIEWED]->(si)
-      RETURN t.task_id, si.si_id, abs(duration.inSeconds(datetime(tac.start_time), datetime(rev.start_time)).seconds) AS time_gap_seconds
-      ORDER BY time_gap_seconds ASC
+      MATCH (ls:Learning_Session)-[tac:TACKLED]->(t:Learning_Task)
+      CALL (t) {
+        MATCH (t)-[:REFERENCES]->(si:Supportive_Information)
+        RETURN si
+        UNION
+        MATCH (tc:Task_Class)-[:GROUPS]->(t), (tc)-[:PROVIDES]->(si:Supportive_Information)
+        RETURN si
+      }
+      OPTIONAL MATCH (ls)-[rev:REVIEWED]->(si)
+      WITH t, si, ls,
+           count(rev) > 0 AS reviewed_in_same_session,
+           min(CASE WHEN rev IS NOT NULL THEN abs(duration.inSeconds(
+             datetime(replace(toString(tac.start_time), ' ', 'T')),
+             datetime(replace(toString(rev.start_time), ' ', 'T'))
+           ).seconds) ELSE NULL END) AS min_gap_seconds
+      RETURN t.task_id AS task_id,
+             si.si_id AS si_id,
+             si.si_title AS si_title,
+             count(DISTINCT ls) AS sessions_tackling_task,
+             sum(CASE WHEN reviewed_in_same_session THEN 1 ELSE 0 END) AS sessions_also_reviewing_si,
+             round((toFloat(sum(CASE WHEN reviewed_in_same_session THEN 1 ELSE 0 END)) / count(DISTINCT ls)) * 100, 2) AS same_session_review_pct,
+             round(avg(min_gap_seconds), 2) AS avg_time_gap_seconds
+      ORDER BY same_session_review_pct DESC, avg_time_gap_seconds ASC
 
   - id: "1.12"
-    note: "Continue on same or different Learning Task or review material"
+    note: "Operationalizes 'after a failed attempt' as the immediately subsequent session activity (TACKLED, TRIED, CONSULTED, or REVIEWED) within the same Learning_Session."
     query: |
       MATCH (s:Student)-[a:ATTEMPTED {passed: false}]->(t:Learning_Task)
-      MATCH (s)-[:STUDIED]->(ls:Learning_Session)-[next_action]->(next_node)
-      WHERE ls.start_time > a.timestamp
-      RETURN type(next_action) AS action_taken, labels(next_node) AS target_type, count(*) AS frequency
+      MATCH (s)-[:STUDIED]->(ls:Learning_Session)
+      WHERE datetime(replace(toString(ls.start_time), ' ', 'T')) <= datetime(replace(toString(a.timestamp), ' ', 'T'))
+        AND datetime(replace(toString(ls.end_time), ' ', 'T')) >= datetime(replace(toString(a.timestamp), ' ', 'T'))
+      MATCH (ls)-[next_rel:TACKLED|TRIED|CONSULTED|REVIEWED]->(next_node)
+      WHERE datetime(replace(toString(next_rel.start_time), ' ', 'T')) > datetime(replace(toString(a.timestamp), ' ', 'T'))
+      WITH a, next_rel, next_node
+      ORDER BY datetime(replace(toString(next_rel.start_time), ' ', 'T')) ASC
+      WITH a, collect({action: type(next_rel), target_type: labels(next_node)[0]})[0] AS immediate_next
+      RETURN immediate_next.action AS action_taken,
+             immediate_next.target_type AS target_type,
+             count(*) AS frequency
       ORDER BY frequency DESC
 
   - id: "1.13"
+    note: "Sums FINISHED.score per student. The percentage is relative to the max_points of the tasks each student completed, not the whole course."
     query: |
-      MATCH (s:Student)-[a:ATTEMPTED]->(:Learning_Task)
-      WITH s, sum(a.score) AS total_score_per_student
-      RETURN avg(total_score_per_student) AS average_total_course_score
+      MATCH (s:Student)-[f:FINISHED]->(t:Learning_Task)
+      WHERE f.score IS NOT NULL
+      WITH s,
+           sum(f.score) AS total_raw_score,
+           sum(t.max_points) AS total_max_points
+      RETURN round(avg(total_raw_score), 2) AS avg_total_raw_score,
+             round(avg(CASE WHEN total_max_points > 0 THEN (toFloat(total_raw_score) / total_max_points) * 100 ELSE NULL END), 2) AS avg_total_relative_score_pct
 
   - id: "1.14"
+    note: "Ordered from highest to lowest average relative score (% of max_points) to allow fair comparison across tasks with different max_points; also shows raw average score."
     query: |
       MATCH ()-[a:ATTEMPTED]->(t:Learning_Task)
-      RETURN t.task_id, avg(a.score) AS average_score
-      ORDER BY average_score DESC
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             t.max_points AS max_points,
+             round(avg(a.score), 2) AS average_score,
+             round(avg(CASE WHEN t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct
+      ORDER BY avg_relative_score_pct DESC
 
   - id: "1.15"
-    note: "Measured in minutes"
-    query: |
-      MATCH (s:Student)-[r:STUDIED]->(ls:Learning_Session)
-      RETURN s.student_id, s.username, sum(toInteger(r.duration)) AS total_time_spent
-      ORDER BY total_time_spent DESC
-
-  - id: "1.16"
-    query: |
-      MATCH (ls:Learning_Session)-[:REVIEWED]->(si:Supportive_Information)
-      RETURN DISTINCT si.si_title AS material_used, "Supportive" AS type
-      UNION
-      MATCH (ls:Learning_Session)-[:CONSULTED]->(pi:Procedural_Information)
-      RETURN DISTINCT pi.pi_title AS material_used, "Procedural" AS type
-
-  - id: "1.17"
-    note: "The graph marks this using the property completion time"
-    query: |
-      MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
-      WHERE r.completion_time IS NOT NULL AND r.completion_time <> ""
-      RETURN DISTINCT si.si_title AS completed_material, "Supportive" AS type
-      UNION
-      MATCH ()-[c:CONSULTED]->(pi:Procedural_Information)
-      WHERE c.completion_time IS NOT NULL AND c.completion_time <> ""
-      RETURN DISTINCT pi.pi_title AS completed_material, "Procedural" AS type
-
-  - id: "1.18"
-    note: "Temporal distribution in the semester."
-    query: |
-      MATCH ()-[r:STUDIED]->(ls:Learning_Session)
-      RETURN substring(ls.start_time, 0, 7) AS learning_month, count(ls) AS session_count
-      ORDER BY learning_month
-
-  - id: "1.19"
-    query: |
-      MATCH ()-[r:STUDIED]->(:Learning_Session)
-      RETURN avg(toInteger(r.duration)) AS average_session_duration_minutes
-
-  - id: "1.20"
-    note: "Time measured in minutes"
-    query: |
-      MATCH ()-[t:TACKLED]->(lt:Learning_Task)
-      RETURN lt.task_title AS content_title, "Task" AS content_type, sum(toInteger(t.time_spent)) AS total_time_spent
-      UNION ALL
-      MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
-      RETURN si.si_title AS content_title, "Supportive Information" AS content_type, sum(toInteger(r.time_spent)) AS total_time_spent
-      UNION ALL
-      MATCH ()-[c:CONSULTED]->(pi:Procedural_Information)
-      RETURN pi.pi_title AS content_title, "Procedural Information" AS content_type, sum(toInteger(c.time_spent)) AS total_time_spent
-
-  - id: "1.21"
-    note: "Time allocation percentage"
-    query: |
-      MATCH ()-[t:TACKLED]->(:Learning_Task) WITH sum(toInteger(t.time_spent)) as task_time
-      MATCH ()-[r:REVIEWED]->(:Supportive_Information) WITH task_time, sum(toInteger(r.time_spent)) as supp_time
-      MATCH ()-[c:CONSULTED]->(:Procedural_Information) WITH task_time, supp_time, sum(toInteger(c.time_spent)) as proc_time
-      WITH task_time, supp_time, proc_time, (task_time + supp_time + proc_time) AS total_time
-      RETURN
-        (toFloat(task_time)/total_time)*100 AS task_percentage,
-        (toFloat(supp_time)/total_time)*100 AS supportive_percentage,
-        (toFloat(proc_time)/total_time)*100 AS procedural_percentage
-
-  - id: "1.22"
-    note: "Examining similar learning profiles"
+    note: "Total course time per student in minutes, computed from STUDIED start_time and end_time (includes students with 0 sessions)."
     query: |
       MATCH (s:Student)
-      OPTIONAL MATCH (s)-[:STUDIED]->(ls:Learning_Session)-[tac:TACKLED]->(:Learning_Task)
-      WITH s, count(tac) AS tasks_done
-      OPTIONAL MATCH (s)-[:STUDIED]->(ls)-[rev:REVIEWED]->(:Supportive_Information)
-      WITH s, tasks_done, count(rev) AS theory_done
-      RETURN tasks_done, theory_done, count(s) AS number_of_students
-      ORDER BY number_of_students DESC
+      OPTIONAL MATCH (s)-[r:STUDIED]->(:Learning_Session)
+      WITH s,
+           coalesce(sum(CASE WHEN r IS NOT NULL THEN toFloat(duration.inSeconds(
+             datetime(replace(toString(r.start_time), ' ', 'T')),
+             datetime(replace(toString(r.end_time), ' ', 'T'))
+           ).seconds) / 60.0 ELSE 0.0 END), 0.0) AS total_time_minutes
+      RETURN s.student_id AS student_id,
+             round(total_time_minutes, 2) AS total_time_minutes
+      ORDER BY total_time_minutes DESC, student_id ASC
+
+  - id: "1.16"
+    note: "Lists all Supportive and Procedural Information pages accessed in at least one Learning_Session."
+    query: |
+      CALL () {
+        MATCH (:Student)-[:STUDIED]->(:Learning_Session)-[:REVIEWED]->(si:Supportive_Information)
+        RETURN DISTINCT si.si_id AS id, si.si_title AS material_used, "Supportive Information" AS type
+        UNION ALL
+        MATCH (:Student)-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi:Procedural_Information)
+        RETURN DISTINCT pi.pi_id AS id, pi.pi_title AS material_used, "Procedural Information" AS type
+      }
+      RETURN id, material_used, type
+      ORDER BY type ASC, id ASC
+
+  - id: "1.17"
+    answerable: false
+    note: "Not answerable with the current schema: Supportive_Information and Procedural_Information have no completion relationship and REVIEWED/CONSULTED edges have no completion_time property (completion is only tracked for Learning_Task via FINISHED and Part_Task_Practice via COMPLETED)."
+    query: |
+      RETURN "Not answerable with current schema" AS status,
+             "Supportive_Information and Procedural_Information have no completion edge or completion_time property in the schema." AS reason
+
+  - id: "1.18"
+    note: "Operationalizes 'when' as day of week (1 = Monday .. 7 = Sunday) and hour of day (0-23) based on Learning_Session.start_time."
+    query: |
+      MATCH (:Student)-[:STUDIED]->(ls:Learning_Session)
+      WITH datetime(replace(toString(ls.start_time), ' ', 'T')) AS dt
+      RETURN dt.dayOfWeek AS day_of_week,
+             ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][dt.dayOfWeek - 1] AS day_name,
+             dt.hour AS hour_of_day,
+             count(*) AS session_count
+      ORDER BY day_of_week ASC, hour_of_day ASC
+
+  - id: "1.19"
+    note: "Duration measured in minutes from STUDIED start_time and end_time."
+    query: |
+      MATCH ()-[r:STUDIED]->(:Learning_Session)
+      WITH toFloat(duration.inSeconds(
+             datetime(replace(toString(r.start_time), ' ', 'T')),
+             datetime(replace(toString(r.end_time), ' ', 'T'))
+           ).seconds) / 60.0 AS duration_minutes
+      RETURN round(avg(duration_minutes), 2) AS avg_session_duration_minutes
+
+  - id: "1.20"
+    note: "Total time in minutes across all learning sessions for each course content item (covers all four 4C/ID content types in the schema, including Part-Task Practice)."
+    query: |
+      CALL () {
+        MATCH ()-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS content_id, lt.task_title AS content_title, "Learning Task" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:TRIED]->(ptp:Part_Task_Practice)
+        RETURN ptp.practice_id AS content_id, ptp.practice_title AS content_title, "Part-Task Practice" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS content_id, si.si_title AS content_title, "Supportive Information" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS content_id, pi.pi_title AS content_title, "Procedural Information" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+      }
+      RETURN content_id, content_title, content_type, round(total_time_minutes, 2) AS total_time_minutes
+      ORDER BY content_type ASC, total_time_minutes DESC
+
+  - id: "1.21"
+    note: "Operationalizes 'course contents' at the item level across all four 4C/ID material types, ranked by total time spent (minutes and share of total time)."
+    query: |
+      CALL () {
+        MATCH ()-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS content_id, lt.task_title AS content_title, "Learning Task" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:TRIED]->(ptp:Part_Task_Practice)
+        RETURN ptp.practice_id AS content_id, ptp.practice_title AS content_title, "Part-Task Practice" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS content_id, si.si_title AS content_title, "Supportive Information" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS content_id, pi.pi_title AS content_title, "Procedural Information" AS content_type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+      }
+      WITH collect({id: content_id, title: content_title, type: content_type, minutes: total_time_minutes}) AS items,
+           sum(total_time_minutes) AS grand_total_minutes
+      UNWIND items AS item
+      RETURN item.id AS content_id,
+             item.title AS content_title,
+             item.type AS content_type,
+             round(item.minutes, 2) AS total_time_minutes,
+             CASE WHEN grand_total_minutes > 0 THEN round((item.minutes / grand_total_minutes) * 100, 2) ELSE 0.0 END AS share_of_total_time_pct
+      ORDER BY total_time_minutes DESC
+
+  - id: "1.22"
+    note: "Partly answerable in Cypher: extracts a per-student behavioral feature table (study time, info-to-task time ratio, attempts per task, platform events, session actions, pass rate); identifying emerging learning profiles requires downstream clustering or statistical analysis outside Cypher."
+    query: |
+      MATCH (s:Student)
+      CALL (s) {
+        OPTIONAL MATCH (s)-[st:STUDIED]->(ls:Learning_Session)
+        RETURN sum(CASE WHEN st IS NOT NULL THEN toFloat(duration.inSeconds(datetime(replace(toString(st.start_time), ' ', 'T')), datetime(replace(toString(st.end_time), ' ', 'T'))).seconds) / 60.0 ELSE NULL END) AS study_time_min,
+               sum(ls.total_actions) AS session_actions
+      }
+      CALL (s) {
+        OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:REVIEWED|CONSULTED]->()
+        RETURN sum(CASE WHEN r IS NOT NULL THEN toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0 ELSE NULL END) AS info_time_min
+      }
+      CALL (s) {
+        OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:TACKLED|TRIED]->()
+        RETURN sum(CASE WHEN r IS NOT NULL THEN toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0 ELSE NULL END) AS task_time_min
+      }
+      CALL (s) {
+        OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t:Learning_Task)
+        RETURN count(a) AS total_attempts,
+               count(DISTINCT t) AS attempted_tasks,
+               avg(CASE WHEN a IS NOT NULL THEN (CASE WHEN a.passed THEN 100.0 ELSE 0.0 END) ELSE NULL END) AS pass_rate_pct
+      }
+      RETURN s.student_id AS student_id,
+             round(coalesce(study_time_min, 0.0), 2) AS total_study_time_minutes,
+             CASE WHEN coalesce(task_time_min, 0.0) > 0 THEN round(coalesce(info_time_min, 0.0) / task_time_min, 2) ELSE NULL END AS info_to_task_time_ratio,
+             CASE WHEN attempted_tasks > 0 THEN round(toFloat(total_attempts) / attempted_tasks, 2) ELSE 0.0 END AS avg_attempts_per_task,
+             s.total_events AS total_platform_events,
+             coalesce(session_actions, 0) AS total_session_actions,
+             round(pass_rate_pct, 2) AS overall_pass_rate_pct
+      ORDER BY total_study_time_minutes DESC
 
   - id: "1.23"
-    note: "Each competence belongs to an overarching competence group"
+    note: "Lists distinct competences developed by Learning_Tasks across the learning unit (entire course). Each competence belongs to an overarching competence group."
     query: |
-      MATCH (lt:Learning_Task)-[:DEVELOPS]->(c:Competence)
-      RETURN DISTINCT c.competence_id, c.competence_title, c.competence_group
+      MATCH (:Learning_Task)-[:DEVELOPS]->(c:Competence)
+      RETURN DISTINCT c.competence_id AS competence_id,
+                      c.competence_title AS competence_title,
+                      c.competence_group AS competence_group
+      ORDER BY competence_id ASC
 
   - id: "1.24"
+    note: "Uses PRACTICES.cognitive_process across Learning_Tasks in the learning unit (entire course); REQUIRES_S links do not carry a cognitive process level."
     query: |
-      MATCH (lt:Learning_Task)-[p:PRACTICES]->(s:Skill)
-      RETURN DISTINCT s.skill_id, s.skill_title, p.cognitive_dimension
+      MATCH (:Learning_Task)-[p:PRACTICES]->(sk:Skill)
+      RETURN DISTINCT sk.skill_id AS skill_id,
+                      sk.skill_title AS skill_title,
+                      p.cognitive_process AS cognitive_process
+      ORDER BY skill_id ASC, cognitive_process ASC
 
   - id: "1.25"
+    note: "Uses APPLIES.knowledge_dimension across Learning_Tasks in the learning unit (entire course); REQUIRES_K links do not carry a knowledge dimension."
     query: |
-      MATCH (lt:Learning_Task)-[a:APPLIES]->(k:Knowledge)
-      RETURN DISTINCT k.knowledge_id, k.knowledge_title, a.knowledge_dimension
+      MATCH (:Learning_Task)-[ap:APPLIES]->(k:Knowledge)
+      RETURN DISTINCT k.knowledge_id AS knowledge_id,
+                      k.knowledge_title AS knowledge_title,
+                      ap.knowledge_dimension AS knowledge_dimension
+      ORDER BY knowledge_id ASC, knowledge_dimension ASC
 
   - id: "1.26"
+    note: "Counts failed attempts separately for Competences, Skills, and Knowledge elements to avoid Cartesian multiplication."
     query: |
-      MATCH ()-[a:ATTEMPTED {passed: false}]->(t:Learning_Task)
-      OPTIONAL MATCH (t)-[:DEVELOPS]->(c:Competence)
-      OPTIONAL MATCH (t)-[:PRACTICES]->(s:Skill)
-      OPTIONAL MATCH (t)-[:APPLIES]->(k:Knowledge)
-      RETURN c.competence_title AS Competence,
-             s.skill_title AS Skill,
-             k.knowledge_title AS Knowledge,
-             count(a) AS failed_attempts
-      ORDER BY failed_attempts DESC
+      CALL () {
+        MATCH ()-[a:ATTEMPTED {passed: false}]->(:Learning_Task)-[:DEVELOPS]->(c:Competence)
+        RETURN "Competence" AS element_type, c.competence_id AS element_id, c.competence_title AS element_title, count(a) AS failed_attempts
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED {passed: false}]->(:Learning_Task)-[:PRACTICES]->(sk:Skill)
+        RETURN "Skill" AS element_type, sk.skill_id AS element_id, sk.skill_title AS element_title, count(a) AS failed_attempts
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED {passed: false}]->(:Learning_Task)-[:APPLIES]->(k:Knowledge)
+        RETURN "Knowledge" AS element_type, k.knowledge_id AS element_id, k.knowledge_title AS element_title, count(a) AS failed_attempts
+      }
+      RETURN element_type, element_id, element_title, failed_attempts
+      ORDER BY element_type ASC, failed_attempts DESC
 
   - id: "2.01"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Total course time in minutes for a single student, computed from STUDIED start_time and end_time."
     query: |
-      MATCH (s:Student {student_id: $student_id})-[r:STUDIED]->(ls:Learning_Session)
-      RETURN s.student_id, sum(toInteger(r.duration)) AS total_time_spent_minutes
+      MATCH (s:Student {student_id: $student_id})
+      OPTIONAL MATCH (s)-[r:STUDIED]->(:Learning_Session)
+      RETURN s.student_id AS student_id,
+             round(coalesce(sum(CASE WHEN r IS NOT NULL THEN toFloat(duration.inSeconds(
+               datetime(replace(toString(r.start_time), ' ', 'T')),
+               datetime(replace(toString(r.end_time), ' ', 'T'))
+             ).seconds) / 60.0 ELSE 0.0 END), 0.0), 2) AS total_time_minutes
 
   - id: "2.02"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Lists every session chronologically with duration in minutes; the row count gives total learning frequency."
     query: |
       MATCH (s:Student {student_id: $student_id})-[r:STUDIED]->(ls:Learning_Session)
-      RETURN ls.start_time AS session_start,
+      RETURN ls.session_id AS session_id,
+             ls.start_time AS session_start,
              ls.end_time AS session_end,
-             toInteger(r.duration) AS session_duration_minutes
-      ORDER BY session_start ASC
+             round(toFloat(duration.inSeconds(
+               datetime(replace(toString(r.start_time), ' ', 'T')),
+               datetime(replace(toString(r.end_time), ' ', 'T'))
+             ).seconds) / 60.0, 2) AS session_duration_minutes
+      ORDER BY datetime(replace(toString(session_start), ' ', 'T')) ASC
 
   - id: "2.03"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Ranks all course items (tasks, part-task practices, supportive and procedural info) by total time spent in minutes."
     query: |
-      CALL () {
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)
-        RETURN lt.task_title AS content_title, "Task" AS type, sum(toInteger(t.time_spent)) AS time_spent
+      MATCH (s:Student {student_id: $student_id})
+      CALL (s) {
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS content_id, lt.task_title AS content_title, "Learning Task" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
         UNION ALL
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
-        RETURN si.si_title AS content_title, "Supportive Info" AS type, sum(toInteger(r.time_spent)) AS time_spent
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:TRIED]->(ptp:Part_Task_Practice)
+        RETURN ptp.practice_id AS content_id, ptp.practice_title AS content_title, "Part-Task Practice" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
         UNION ALL
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[c:CONSULTED]->(pi:Procedural_Information)
-        RETURN pi.pi_title AS content_title, "Procedural Info" AS type, sum(toInteger(c.time_spent)) AS time_spent
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS content_id, si.si_title AS content_title, "Supportive Information" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS content_id, pi.pi_title AS content_title, "Procedural Information" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
       }
-      RETURN content_title, type, sum(time_spent) AS total_time_spent
-      ORDER BY total_time_spent DESC            
+      RETURN content_id, content_title, type, round(total_time_minutes, 2) AS total_time_minutes
+      ORDER BY total_time_minutes DESC
 
   - id: "2.04"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
     query: |
       MATCH (s:Student {student_id: $student_id})-[:ATTEMPTED]->(t:Learning_Task)
-      RETURN DISTINCT t.task_id, t.task_title
+      RETURN DISTINCT t.task_id AS task_id,
+                      t.task_title AS task_title
+      ORDER BY task_id ASC
 
   - id: "2.05"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Operationalizes 'written answer' as any non-empty ATTEMPTED.student_response. The schema does not distinguish free-text written responses from other logged response strings; task_type is returned to help identify written-response task types. Delimiter-only H5P responses (e.g., [,][,]) are treated as empty."
     query: |
       MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
-      WHERE a.student_response IS NOT NULL AND a.student_response <> ""
-      RETURN DISTINCT t.task_id, t.task_title
+      WHERE a.student_response IS NOT NULL AND trim(toString(a.student_response)) <> ""
+        AND replace(trim(toString(a.student_response)), '[,]', '') <> ""
+      RETURN DISTINCT t.task_id AS task_id,
+                      t.task_title AS task_title,
+                      t.task_type AS task_type
+      ORDER BY task_id ASC
 
   - id: "2.06"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Returns only learning tasks where the student's earliest chronological attempt was passed."
     query: |
       MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
-      WITH t, a ORDER BY a.timestamp ASC
+      WITH t, a ORDER BY datetime(replace(toString(a.timestamp), ' ', 'T')) ASC
       WITH t, collect(a)[0] AS first_attempt
-      RETURN t.task_id AS task_id, 
-             t.task_title AS task_title, 
-             first_attempt.passed AS passed_first_try,
+      WHERE first_attempt.passed = true
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
              first_attempt.score AS first_attempt_score,
+             t.max_points AS max_points,
              first_attempt.timestamp AS attempt_time
+      ORDER BY task_id ASC
 
   - id: "2.07"
     parameters:
-      student_id: "3"
-    note: 
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Operationalizes 'possess' (mastery) separately per Competence, Skill, and Knowledge element: either all associated Learning_Tasks passed OR average relative score >= 80% across all associated tasks (unattempted tasks count as 0%)."
     query: |
-      MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED {passed: true}]->(t:Learning_Task)
-      OPTIONAL MATCH (t)-[:DEVELOPS]->(c:Competence)
-      OPTIONAL MATCH (t)-[:PRACTICES]->(sk:Skill)
-      OPTIONAL MATCH (t)-[:APPLIES]->(k:Knowledge)
-      RETURN DISTINCT c.competence_title AS Competence,
-                      sk.skill_title AS Skill,
-                      k.knowledge_title AS Knowledge
+      MATCH (s:Student {student_id: $student_id})
+      CALL (s) {
+        MATCH (t:Learning_Task)-[:DEVELOPS]->(c:Competence)
+        WITH DISTINCT s, c, t
+        OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t)
+        WITH c, t,
+             max(CASE WHEN a.passed THEN 1 ELSE 0 END) AS task_passed,
+             count(a) > 0 AS task_attempted,
+             coalesce(avg(CASE WHEN a IS NOT NULL AND t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 0.0) AS task_avg_pct
+        WITH c,
+             count(DISTINCT t) AS total_tasks,
+             sum(CASE WHEN task_attempted THEN 1 ELSE 0 END) AS attempted_tasks,
+             sum(task_passed) AS passed_tasks,
+             avg(task_avg_pct) AS avg_relative_score_pct
+        WHERE (total_tasks > 0 AND passed_tasks = total_tasks) OR avg_relative_score_pct >= 80.0
+        RETURN "Competence" AS element_type, c.competence_id AS element_id, c.competence_title AS element_title,
+               attempted_tasks, passed_tasks, total_tasks, round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+        UNION ALL
+        MATCH (t:Learning_Task)-[:PRACTICES]->(sk:Skill)
+        WITH DISTINCT s, sk, t
+        OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t)
+        WITH sk, t,
+             max(CASE WHEN a.passed THEN 1 ELSE 0 END) AS task_passed,
+             count(a) > 0 AS task_attempted,
+             coalesce(avg(CASE WHEN a IS NOT NULL AND t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 0.0) AS task_avg_pct
+        WITH sk,
+             count(DISTINCT t) AS total_tasks,
+             sum(CASE WHEN task_attempted THEN 1 ELSE 0 END) AS attempted_tasks,
+             sum(task_passed) AS passed_tasks,
+             avg(task_avg_pct) AS avg_relative_score_pct
+        WHERE (total_tasks > 0 AND passed_tasks = total_tasks) OR avg_relative_score_pct >= 80.0
+        RETURN "Skill" AS element_type, sk.skill_id AS element_id, sk.skill_title AS element_title,
+               attempted_tasks, passed_tasks, total_tasks, round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+        UNION ALL
+        MATCH (t:Learning_Task)-[:APPLIES]->(k:Knowledge)
+        WITH DISTINCT s, k, t
+        OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t)
+        WITH k, t,
+             max(CASE WHEN a.passed THEN 1 ELSE 0 END) AS task_passed,
+             count(a) > 0 AS task_attempted,
+             coalesce(avg(CASE WHEN a IS NOT NULL AND t.max_points > 0 THEN (toFloat(a.score) / t.max_points) * 100 ELSE NULL END), 0.0) AS task_avg_pct
+        WITH k,
+             count(DISTINCT t) AS total_tasks,
+             sum(CASE WHEN task_attempted THEN 1 ELSE 0 END) AS attempted_tasks,
+             sum(task_passed) AS passed_tasks,
+             avg(task_avg_pct) AS avg_relative_score_pct
+        WHERE (total_tasks > 0 AND passed_tasks = total_tasks) OR avg_relative_score_pct >= 80.0
+        RETURN "Knowledge" AS element_type, k.knowledge_id AS element_id, k.knowledge_title AS element_title,
+               attempted_tasks, passed_tasks, total_tasks, round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+      }
+      RETURN element_type, element_id, element_title, attempted_tasks, passed_tasks, total_tasks, avg_relative_score_pct
+      ORDER BY element_type ASC, avg_relative_score_pct DESC
 
   - id: "2.08"
     parameters:
-      student_id: "3"
-    note: Time measured in minutes.
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Total time spent per learning task across all sessions, measured in minutes from TACKLED start_time and end_time."
     query: |
-      MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)
-      RETURN lt.task_id, lt.task_title, sum(toInteger(t.time_spent)) AS total_time_spent_on_task
-      ORDER BY total_time_spent_on_task DESC
+      MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[r:TACKLED]->(lt:Learning_Task)
+      WITH lt,
+           toFloat(duration.inSeconds(
+             datetime(replace(toString(r.start_time), ' ', 'T')),
+             datetime(replace(toString(r.end_time), ' ', 'T'))
+           ).seconds) / 60.0 AS visit_minutes
+      RETURN lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             round(sum(visit_minutes), 2) AS total_time_minutes
+      ORDER BY total_time_minutes DESC
 
   - id: "2.09"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
     query: |
       MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
       WITH t, count(a) AS attempt_count
       WHERE attempt_count > 1
-      RETURN t.task_id, t.task_title, attempt_count
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             attempt_count
+      ORDER BY attempt_count DESC, task_id ASC
 
   - id: "2.10"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Calculates the percentage of all Learning_Tasks in the course that the student attempted more than once."
     query: |
       MATCH (all_t:Learning_Task)
-      WITH count(all_t) AS total_tasks
-      MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
-      WITH total_tasks, t, count(a) AS attempt_count
-      WITH total_tasks, sum(CASE WHEN attempt_count > 1 THEN 1 ELSE 0 END) AS multiple_attempt_tasks
-      RETURN (toFloat(multiple_attempt_tasks) / total_tasks) * 100 AS percentage_multiple_attempts
+      WITH count(DISTINCT all_t) AS total_course_tasks
+      MATCH (s:Student {student_id: $student_id})
+      OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t:Learning_Task)
+      WITH total_course_tasks, t, count(a) AS attempt_count
+      WITH total_course_tasks,
+           sum(CASE WHEN attempt_count > 1 THEN 1 ELSE 0 END) AS multiple_attempt_tasks
+      RETURN CASE WHEN total_course_tasks > 0 THEN round((toFloat(multiple_attempt_tasks) / total_course_tasks) * 100, 2) ELSE 0.0 END AS percentage_multiple_attempts
 
   - id: "2.11"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Shows chronological score progression for every task the student attempted more than once."
     query: |
       MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
+      WITH t, a ORDER BY datetime(replace(toString(a.timestamp), ' ', 'T')) ASC
+      WITH t, collect(a) AS attempts
+      WHERE size(attempts) > 1
+      UNWIND range(0, size(attempts) - 1) AS idx
+      WITH t, idx + 1 AS attempt_number, attempts[idx] AS att
       RETURN t.task_id AS task_id,
              t.task_title AS task_title,
-             a.timestamp AS timestamp,
-             a.score AS score,
-             a.passed AS passed
-      ORDER BY task_id, a.timestamp ASC
-      
-      
+             attempt_number,
+             att.timestamp AS timestamp,
+             att.score AS score,
+             CASE WHEN t.max_points > 0 THEN round((toFloat(att.score) / t.max_points) * 100, 2) ELSE NULL END AS relative_score_pct,
+             att.passed AS passed
+      ORDER BY task_id ASC, attempt_number ASC
+
   - id: "2.12"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Lists all course items (tasks, part-task practices, supportive/procedural info) accessed between consecutive attempts on the same task."
     query: |
       MATCH (s:Student {student_id: $student_id})-[a:ATTEMPTED]->(t:Learning_Task)
-      WITH t, s, a ORDER BY a.timestamp ASC
+      WITH t, s, a ORDER BY datetime(replace(toString(a.timestamp), ' ', 'T')) ASC
       WITH t, s, collect(a) AS attempts
       WHERE size(attempts) > 1
-      UNWIND range(0, size(attempts)-2) AS i
-      WITH t, s, attempts[i] AS a1, attempts[i+1] AS a2
-      OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[action]->(target)
-      WHERE action.start_time > a1.timestamp AND action.start_time < a2.timestamp
-      RETURN t.task_id AS Task,
-             a1.timestamp AS First_Attempt,
-             a2.timestamp AS Next_Attempt,
-             action.start_time AS Action_Time,
-             type(action) AS Intervening_Action,
-             labels(target)[0] AS Target_Type,
-             coalesce(target.task_title, target.si_title, target.pi_title, "No Intervening Actions") AS Target_Title 
-      ORDER BY Task, First_Attempt, Action_Time ASC
+      UNWIND range(0, size(attempts) - 2) AS i
+      WITH t, s, attempts[i] AS a1, attempts[i + 1] AS a2
+      OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[action:TACKLED|TRIED|REVIEWED|CONSULTED]->(target)
+      WHERE datetime(replace(toString(action.start_time), ' ', 'T')) > datetime(replace(toString(a1.timestamp), ' ', 'T'))
+        AND datetime(replace(toString(action.start_time), ' ', 'T')) < datetime(replace(toString(a2.timestamp), ' ', 'T'))
+      RETURN t.task_id AS task_id,
+             a1.timestamp AS previous_attempt_time,
+             a2.timestamp AS next_attempt_time,
+             action.start_time AS action_time,
+             type(action) AS intervening_action,
+             labels(target)[0] AS target_type,
+             coalesce(target.task_title, target.practice_title, target.si_title, target.pi_title, "No Intervening Actions") AS target_title
+      ORDER BY task_id ASC, datetime(replace(toString(previous_attempt_time), ' ', 'T')) ASC, datetime(replace(toString(action_time), ' ', 'T')) ASC
 
   - id: "2.13"
     parameters:
-      student_id: "3"
+      student_id: "u8576ded987b5eea371a6"
+    note: "Returns FINISHED tasks with no ATTEMPTED edge for the student, including completion_type to distinguish manual vs automatic completion."
     query: |
       MATCH (s:Student {student_id: $student_id})-[f:FINISHED]->(t:Learning_Task)
       WHERE NOT (s)-[:ATTEMPTED]->(t)
-      RETURN t.task_id, t.task_title, f.completion_time
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             f.completion_time AS completion_time,
+             f.completion_type AS completion_type
+      ORDER BY datetime(replace(toString(completion_time), ' ', 'T')) ASC
 
   - id: "2.14"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
     query: |
       MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[:REVIEWED]->(si:Supportive_Information)
-      RETURN DISTINCT si.si_id, si.si_title
+      RETURN DISTINCT si.si_id AS si_id,
+                      si.si_title AS si_title
+      ORDER BY si_id ASC
 
   - id: "2.15"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
     query: |
       MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi:Procedural_Information)
-      RETURN DISTINCT pi.pi_id, pi.pi_title
+      RETURN DISTINCT pi.pi_id AS pi_id,
+                      pi.pi_title AS pi_title
+      ORDER BY pi_id ASC
 
   - id: "2.16"
     parameters:
-      student_id: "3"
-    note: "List does not include solution attempts."
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Chronological timeline of session item accesses across all four 4C/ID content types (includes Part-Task Practice; excludes ATTEMPTED submissions)."
     query: |
-      CALL () {
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)
-        RETURN lt.task_title AS content, "Task" AS type, t.start_time AS timestamp
+      MATCH (s:Student {student_id: $student_id})
+      CALL (s) {
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS item_id, lt.task_title AS content, "Learning Task" AS type, r.start_time AS timestamp
         UNION ALL
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
-        RETURN si.si_title AS content, "Supportive Information" AS type, r.start_time AS timestamp
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:TRIED]->(ptp:Part_Task_Practice)
+        RETURN ptp.practice_id AS item_id, ptp.practice_title AS content, "Part-Task Practice" AS type, r.start_time AS timestamp
         UNION ALL
-        MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[c:CONSULTED]->(pi:Procedural_Information)
-        RETURN pi.pi_title AS content, "Procedural Information" AS type, c.start_time AS timestamp
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS item_id, si.si_title AS content, "Supportive Information" AS type, r.start_time AS timestamp
+        UNION ALL
+        MATCH (s)-[:STUDIED]->(:Learning_Session)-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS item_id, pi.pi_title AS content, "Procedural Information" AS type, r.start_time AS timestamp
       }
-      RETURN content, type, timestamp
-      ORDER BY timestamp ASC
+      RETURN item_id, content, type, timestamp
+      ORDER BY datetime(replace(toString(timestamp), ' ', 'T')) ASC
 
   - id: "2.17"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Checks Procedural Information linked directly to the task (CUES) for all tasks the student attempted or tackled. Task_Class OFFERS links are excluded because procedural information is task-specific."
     query: |
-      MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi:Procedural_Information)<-[:CUES]-(t:Learning_Task)<-[:ATTEMPTED]-(s)
-      RETURN DISTINCT t.task_id, t.task_title, pi.pi_title AS Procedural_Information_Consulted
+      MATCH (s:Student {student_id: $student_id})
+      MATCH (t:Learning_Task)
+      WHERE (s)-[:ATTEMPTED]->(t) OR EXISTS { MATCH (s)-[:STUDIED]->(:Learning_Session)-[:TACKLED]->(t) }
+      MATCH (t)-[:CUES]->(pi:Procedural_Information)
+      WITH DISTINCT s, t, pi
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             pi.pi_id AS pi_id,
+             pi.pi_title AS pi_title,
+             EXISTS { MATCH (s)-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi) } AS consulted_pi
+      ORDER BY task_id ASC, pi_id ASC
 
   - id: "2.18"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Checks whether Supportive Information linked directly (REFERENCES) or via parent Task_Class (PROVIDES) was reviewed before the student first worked on (TACKLED or ATTEMPTED) the task."
     query: |
-      MATCH (s:Student {student_id: $student_id})-[:STUDIED]->(:Learning_Session)-[rev:REVIEWED]->(si:Supportive_Information)<-[:REFERENCES]-(t:Learning_Task)
-      MATCH (s)-[a:ATTEMPTED]->(t)
-      WHERE rev.start_time < a.timestamp
-      RETURN DISTINCT t.task_title, si.si_title, rev.start_time AS reviewed_time, a.timestamp AS attempt_time
+      MATCH (s:Student {student_id: $student_id})
+      MATCH (t:Learning_Task)
+      WHERE (s)-[:ATTEMPTED]->(t) OR EXISTS { MATCH (s)-[:STUDIED]->(:Learning_Session)-[:TACKLED]->(t) }
+      CALL (s, t) {
+        OPTIONAL MATCH (s)-[a:ATTEMPTED]->(t)
+        RETURN min(datetime(replace(toString(a.timestamp), ' ', 'T'))) AS first_attempt_dt
+      }
+      CALL (s, t) {
+        OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[tac:TACKLED]->(t)
+        RETURN min(datetime(replace(toString(tac.start_time), ' ', 'T'))) AS first_tackle_dt
+      }
+      WITH s, t,
+           CASE
+             WHEN first_tackle_dt IS NOT NULL AND first_attempt_dt IS NOT NULL THEN
+               CASE WHEN first_tackle_dt < first_attempt_dt THEN first_tackle_dt ELSE first_attempt_dt END
+             ELSE coalesce(first_tackle_dt, first_attempt_dt)
+           END AS first_work_dt
+      OPTIONAL MATCH (t)-[:REFERENCES]->(si_direct:Supportive_Information)
+      OPTIONAL MATCH (tc:Task_Class)-[:GROUPS]->(t)
+      OPTIONAL MATCH (tc)-[:PROVIDES]->(si_class:Supportive_Information)
+      WITH s, t, first_work_dt, [x IN collect(DISTINCT si_direct) + collect(DISTINCT si_class) WHERE x IS NOT NULL] AS linked_sis
+      UNWIND linked_sis AS si
+      WITH DISTINCT s, t, first_work_dt, si
+      OPTIONAL MATCH (s)-[:STUDIED]->(:Learning_Session)-[rev:REVIEWED]->(si)
+      WITH t, si, first_work_dt, min(datetime(replace(toString(rev.start_time), ' ', 'T'))) AS first_review_dt
+      RETURN t.task_id AS task_id,
+             t.task_title AS task_title,
+             si.si_id AS si_id,
+             si.si_title AS si_title,
+             first_review_dt,
+             first_work_dt,
+             (first_review_dt IS NOT NULL AND first_review_dt < first_work_dt) AS reviewed_before_task
+      ORDER BY task_id ASC, si_id ASC
 
   - id: "2.19"
     parameters:
-      student_id: "3"
+      student_id: "ud58c8c263cadc05ac002"
+    note: "Partly answerable: combines Learning_Tasks (FINISHED) and Part_Task_Practice exercises (COMPLETED) into overall course completion percentage. Supportive_Information and Procedural_Information have no completion tracking in the schema and are excluded."
     query: |
       MATCH (all_t:Learning_Task)
-      WITH count(all_t) AS total_tasks
+      WITH count(DISTINCT all_t) AS total_tasks
+      MATCH (all_p:Part_Task_Practice)
+      WITH total_tasks, count(DISTINCT all_p) AS total_practices
       MATCH (s:Student {student_id: $student_id})
-      OPTIONAL MATCH (s)-[:FINISHED]->(t:Learning_Task)
-      WITH total_tasks, count(DISTINCT t) AS finished_tasks
-      RETURN (toFloat(finished_tasks) / total_tasks) * 100 AS course_completion_percentage
+      OPTIONAL MATCH (s)-[:FINISHED]->(ft:Learning_Task)
+      WITH total_tasks, total_practices, s, count(DISTINCT ft) AS completed_tasks
+      OPTIONAL MATCH (s)-[:COMPLETED]->(cp:Part_Task_Practice)
+      WITH total_tasks, total_practices, completed_tasks, count(DISTINCT cp) AS completed_practices
+      WITH total_tasks, total_practices, completed_tasks, completed_practices,
+           (total_tasks + total_practices) AS total_items,
+           (completed_tasks + completed_practices) AS completed_items
+      RETURN completed_tasks,
+             total_tasks,
+             completed_practices,
+             total_practices,
+             CASE WHEN total_items > 0 THEN round((toFloat(completed_items) / total_items) * 100, 2) ELSE 0.0 END AS course_completion_percentage
 
   - id: "3.01"
+    note: "Covers the three content types named in the CQ (Learning Tasks, Supportive Information, Procedural Information); items with 0% access are preserved via OPTIONAL MATCH. Can be extended with Part-Task Practice via TRIED."
     query: |
-      MATCH (s:Student) WITH count(DISTINCT s) as total_students
+      MATCH (s:Student) WITH count(DISTINCT s) AS total_students
       CALL (total_students) {
-          MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:TACKLED]->(lt:Learning_Task)
-          WITH total_students, lt.task_id AS id, lt.task_title AS title, "Task" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS access_percentage
-          UNION ALL
-          MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:REVIEWED]->(si:Supportive_Information)
-          WITH total_students, si.si_id AS id, si.si_title AS title, "Supportive Info" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS access_percentage
-          UNION ALL
-          MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi:Procedural_Information)
-          WITH total_students, pi.pi_id AS id, pi.pi_title AS title, "Procedural Info" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS access_percentage
+        MATCH (lt:Learning_Task)
+        OPTIONAL MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:TACKLED]->(lt)
+        WITH total_students, lt.task_id AS id, lt.task_title AS title, "Learning Task" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS access_percentage
+        UNION ALL
+        MATCH (si:Supportive_Information)
+        OPTIONAL MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:REVIEWED]->(si)
+        WITH total_students, si.si_id AS id, si.si_title AS title, "Supportive Information" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS access_percentage
+        UNION ALL
+        MATCH (pi:Procedural_Information)
+        OPTIONAL MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[:CONSULTED]->(pi)
+        WITH total_students, pi.pi_id AS id, pi.pi_title AS title, "Procedural Information" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS access_percentage
       }
-      RETURN id, title, type, access_percentage ORDER BY type, access_percentage DESC
+      RETURN id, title, type, access_percentage
+      ORDER BY type ASC, access_percentage DESC
 
   - id: "3.02"
-    note: "Relies on the FINISHED edge for tasks and completion_time property for info pages"
+    note: "Partly answerable: computes completion percentage for Learning_Tasks via FINISHED (preserving 0% tasks via OPTIONAL MATCH). Procedural_Information and Supportive_Information have no completion edge or completion_time property in the schema. Part_Task_Practice also supports completion via COMPLETED if needed."
     query: |
-      MATCH (s:Student) WITH count(DISTINCT s) as total_students
-      CALL (total_students) {
-          MATCH (st:Student)-[:FINISHED]->(lt:Learning_Task)
-          WITH total_students, lt.task_id AS id, lt.task_title AS title, "Task" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS completion_percentage
-          UNION ALL
-          MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information) WHERE r.completion_time IS NOT NULL AND r.completion_time <> ""
-          WITH total_students, si.si_id AS id, si.si_title AS title, "Supportive Info" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS completion_percentage
-          UNION ALL
-          MATCH (st:Student)-[:STUDIED]->(:Learning_Session)-[c:CONSULTED]->(pi:Procedural_Information) WHERE c.completion_time IS NOT NULL AND c.completion_time <> ""
-          WITH total_students, pi.pi_id AS id, pi.pi_title AS title, "Procedural Info" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count)/total_students)*100 AS completion_percentage
-      }
-      RETURN id, title, type, completion_percentage ORDER BY type, completion_percentage DESC
+      MATCH (s:Student) WITH count(DISTINCT s) AS total_students
+      MATCH (lt:Learning_Task)
+      OPTIONAL MATCH (st:Student)-[:FINISHED]->(lt)
+      WITH total_students, lt, count(DISTINCT st) AS student_count
+      RETURN lt.task_id AS id,
+             lt.task_title AS title,
+             "Learning Task" AS type,
+             CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS completion_percentage
+      ORDER BY completion_percentage DESC, id ASC
 
   - id: "3.03"
     query: |
-      MATCH (s:Student) WITH count(DISTINCT s) as total_students
+      MATCH (s:Student) WITH count(DISTINCT s) AS total_students
       MATCH (lt:Learning_Task)
       OPTIONAL MATCH (st:Student)-[:ATTEMPTED]->(lt)
       WITH total_students, lt, count(DISTINCT st) AS attempting_students
-      RETURN lt.task_id, lt.task_title, (toFloat(attempting_students) / total_students) * 100 AS attempt_percentage ORDER BY attempt_percentage DESC
+      RETURN lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             CASE WHEN total_students > 0 THEN round((toFloat(attempting_students) / total_students) * 100, 2) ELSE 0.0 END AS attempt_percentage
+      ORDER BY attempt_percentage DESC
 
   - id: "3.04"
-    note: "Averages the time_spent property from TACKLED, REVIEWED, and CONSULTED edges."
+    note: "Reports average time in minutes both per student and per session visit for the three named content types (computed from start_time and end_time). Can be extended with Part-Task Practice via TRIED."
     query: |
       CALL () {
-          MATCH ()-[t:TACKLED]->(lt:Learning_Task)
-          RETURN lt.task_id AS id, lt.task_title AS title, "Task" AS type, avg(toInteger(t.time_spent)) AS avg_time_spent
-          UNION ALL
-          MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
-          RETURN si.si_id AS id, si.si_title AS title, "Supportive Info" AS type, avg(toInteger(r.time_spent)) AS avg_time_spent
-          UNION ALL
-          MATCH ()-[c:CONSULTED]->(pi:Procedural_Information)
-          RETURN pi.pi_id AS id, pi.pi_title AS title, "Procedural Info" AS type, avg(toInteger(c.time_spent)) AS avg_time_spent
+        MATCH (s:Student)-[:STUDIED]->(:Learning_Session)-[r:TACKLED]->(lt:Learning_Task)
+        WITH lt, s,
+             count(r) AS visits,
+             sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS student_minutes
+        RETURN lt.task_id AS id, lt.task_title AS title, "Learning Task" AS type,
+               round(avg(student_minutes), 2) AS avg_minutes_per_student,
+               round(sum(student_minutes) / sum(visits), 2) AS avg_minutes_per_visit
+        UNION ALL
+        MATCH (s:Student)-[:STUDIED]->(:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
+        WITH si, s,
+             count(r) AS visits,
+             sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS student_minutes
+        RETURN si.si_id AS id, si.si_title AS title, "Supportive Information" AS type,
+               round(avg(student_minutes), 2) AS avg_minutes_per_student,
+               round(sum(student_minutes) / sum(visits), 2) AS avg_minutes_per_visit
+        UNION ALL
+        MATCH (s:Student)-[:STUDIED]->(:Learning_Session)-[r:CONSULTED]->(pi:Procedural_Information)
+        WITH pi, s,
+             count(r) AS visits,
+             sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS student_minutes
+        RETURN pi.pi_id AS id, pi.pi_title AS title, "Procedural Information" AS type,
+               round(avg(student_minutes), 2) AS avg_minutes_per_student,
+               round(sum(student_minutes) / sum(visits), 2) AS avg_minutes_per_visit
       }
-      RETURN id, title, type, avg_time_spent ORDER BY type, avg_time_spent DESC
+      RETURN id, title, type, avg_minutes_per_student, avg_minutes_per_visit
+      ORDER BY type ASC, avg_minutes_per_student DESC
 
   - id: "3.05"
+    note: "Total time spent in minutes (computed from start_time and end_time) for the three named content types. Can be extended with Part-Task Practice via TRIED."
     query: |
       CALL () {
-          MATCH ()-[t:TACKLED]->(lt:Learning_Task)
-          RETURN lt.task_id AS id, lt.task_title AS title, "Task" AS type, sum(toInteger(t.time_spent)) AS total_time_spent
-          UNION ALL
-          MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
-          RETURN si.si_id AS id, si.si_title AS title, "Supportive Info" AS type, sum(toInteger(r.time_spent)) AS total_time_spent
-          UNION ALL
-          MATCH ()-[c:CONSULTED]->(pi:Procedural_Information)
-          RETURN pi.pi_id AS id, pi.pi_title AS title, "Procedural Info" AS type, sum(toInteger(c.time_spent)) AS total_time_spent
+        MATCH ()-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS id, lt.task_title AS title, "Learning Task" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS id, si.si_title AS title, "Supportive Information" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH ()-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS id, pi.pi_title AS title, "Procedural Information" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
       }
-      RETURN id, title, type, total_time_spent 
-      ORDER BY type, total_time_spent DESC
+      RETURN id, title, type, round(total_time_minutes, 2) AS total_time_minutes
+      ORDER BY type ASC, total_time_minutes DESC
 
   - id: "3.06"
+    note: "Averages ATTEMPTED edges per attempting student for each task."
     query: |
       MATCH (s:Student)-[a:ATTEMPTED]->(lt:Learning_Task)
-      RETURN lt.task_id, lt.task_title, toFloat(count(a)) / count(DISTINCT s) AS avg_attempts_per_student
+      RETURN lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             round(toFloat(count(a)) / count(DISTINCT s), 2) AS avg_attempts_per_student
       ORDER BY avg_attempts_per_student DESC
 
   - id: "3.07"
-    note: "Averages the score property on the ATTEMPTED edge."
+    note: "Averages the score property on ATTEMPTED edges per task."
     query: |
       MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)
-      RETURN lt.task_id, lt.task_title, avg(a.score) AS average_score ORDER BY average_score DESC
+      RETURN lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             round(avg(a.score), 2) AS average_score
+      ORDER BY average_score DESC
 
   - id: "3.08"
+    note: "Counts daily accesses for the three named content types (Learning Tasks, Supportive Information, Procedural Information). Can be extended with Part-Task Practice via TRIED."
     query: |
       CALL () {
-          MATCH (:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)
-          RETURN lt.task_id AS id, "Task" AS type, substring(t.start_time, 0, 10) AS access_date, count(*) AS access_count
-          UNION ALL
-          MATCH (:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
-          RETURN si.si_id AS id, "Supportive Info" AS type, substring(r.start_time, 0, 10) AS access_date, count(*) AS access_count
-          UNION ALL
-          MATCH (:Learning_Session)-[c:CONSULTED]->(pi:Procedural_Information)
-          RETURN pi.pi_id AS id, "Procedural Info" AS type, substring(c.start_time, 0, 10) AS access_date, count(*) AS access_count
+        MATCH (:Learning_Session)-[r:TACKLED]->(lt:Learning_Task)
+        RETURN lt.task_id AS id, "Learning Task" AS type,
+               toString(date(datetime(replace(toString(r.start_time), ' ', 'T')))) AS access_date, count(*) AS access_count
+        UNION ALL
+        MATCH (:Learning_Session)-[r:REVIEWED]->(si:Supportive_Information)
+        RETURN si.si_id AS id, "Supportive Information" AS type,
+               toString(date(datetime(replace(toString(r.start_time), ' ', 'T')))) AS access_date, count(*) AS access_count
+        UNION ALL
+        MATCH (:Learning_Session)-[r:CONSULTED]->(pi:Procedural_Information)
+        RETURN pi.pi_id AS id, "Procedural Information" AS type,
+               toString(date(datetime(replace(toString(r.start_time), ' ', 'T')))) AS access_date, count(*) AS access_count
       }
-      RETURN id, type, access_date, access_count 
-      ORDER BY access_date ASC, id ASC
+      RETURN id, type, access_date, access_count
+      ORDER BY access_date ASC, type ASC, id ASC
 
   - id: "3.09"
+    note: "Returns students with a FINISHED edge and no ATTEMPTED edge for a task, including completion_type to distinguish manual vs automatic completion."
     query: |
-      MATCH (s:Student)-[:FINISHED]->(lt:Learning_Task)
+      MATCH (s:Student)-[f:FINISHED]->(lt:Learning_Task)
       WHERE NOT (s)-[:ATTEMPTED]->(lt)
-      RETURN s.student_id, s.username, lt.task_id, lt.task_title
+      RETURN s.student_id AS student_id,
+             lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             f.completion_type AS completion_type
+      ORDER BY task_id ASC, student_id ASC
 
   - id: "3.10"
     parameters:
       task_id: "A1"
+    note: "Lists non-empty incorrect answers submitted for the specified task (excludes blank/unlogged responses). Delimiter-only H5P responses (e.g., [,][,]) are treated as empty."
     query: |
       MATCH ()-[a:ATTEMPTED {passed: false}]->(lt:Learning_Task {task_id: $task_id})
-      RETURN a.student_response AS incorrect_response, count(*) AS frequency
+      WHERE a.student_response IS NOT NULL AND trim(toString(a.student_response)) <> ""
+        AND replace(trim(toString(a.student_response)), '[,]', '') <> ""
+      RETURN a.student_response AS incorrect_response,
+             count(*) AS frequency
       ORDER BY frequency DESC
 
   - id: "3.11"
     parameters:
       task_id: "A1"
-    note: "Defines difficulty as having more than 1 failed attempt."
+    note: "Operationalizes 'had difficulties' as more than one failed attempt OR an average score below 50% of max_points on the task."
     query: |
-      MATCH (s:Student)-[a:ATTEMPTED {passed: false}]->(lt:Learning_Task {task_id: $task_id})
-      WITH s, count(a) AS failed_attempts
-      WHERE failed_attempts > 1
-      RETURN s.student_id, s.username, failed_attempts
-      ORDER BY failed_attempts DESC
-      
+      MATCH (s:Student)-[a:ATTEMPTED]->(lt:Learning_Task {task_id: $task_id})
+      WITH s, lt,
+           count(a) AS total_attempts,
+           sum(CASE WHEN NOT a.passed THEN 1 ELSE 0 END) AS failed_attempts,
+           avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END) AS avg_relative_score_pct
+      WHERE failed_attempts > 1 OR avg_relative_score_pct < 50.0
+      RETURN s.student_id AS student_id,
+             total_attempts,
+             failed_attempts,
+             round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+      ORDER BY failed_attempts DESC, avg_relative_score_pct ASC
+
   - id: "4.01"
     query: |
       MATCH (lt:Learning_Task)
       OPTIONAL MATCH (lt)-[:DEVELOPS]->(c:Competence)
       OPTIONAL MATCH (lt)-[:PRACTICES]->(sk:Skill)
       OPTIONAL MATCH (lt)-[:APPLIES]->(k:Knowledge)
-      RETURN lt.task_id, lt.task_title, collect(DISTINCT c.competence_title) AS Competences, collect(DISTINCT sk.skill_title) AS Skills, collect(DISTINCT k.knowledge_title) AS Knowledge_Elements
+      RETURN lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             collect(DISTINCT c.competence_title) AS competences,
+             collect(DISTINCT sk.skill_title) AS skills,
+             collect(DISTINCT k.knowledge_title) AS knowledge_elements
+      ORDER BY task_id ASC
 
   - id: "4.02"
-    note: "Checks percentage of students who submitted an attempt on tasks associated with the specific educational dimensions."
+    note: "Operationalizes 'practiced' as submitting at least one ATTEMPTED edge on a task linked to each Competence, Skill, or Knowledge element taught in the course (0% elements are preserved)."
     query: |
       MATCH (s:Student) WITH count(DISTINCT s) AS total_students
       CALL (total_students) {
-          MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:DEVELOPS]->(c:Competence)
-          WITH total_students, c.competence_id AS id, c.competence_title AS title, "Competence" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count) / total_students) * 100 AS percentage
-          UNION ALL
-          MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:PRACTICES]->(sk:Skill)
-          WITH total_students, sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count) / total_students) * 100 AS percentage
-          UNION ALL
-          MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:APPLIES]->(k:Knowledge)
-          WITH total_students, k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type, count(DISTINCT st) AS student_count
-          RETURN id, title, type, (toFloat(student_count) / total_students) * 100 AS percentage
+        MATCH (c:Competence)
+        WHERE EXISTS { (:Learning_Task)-[:DEVELOPS]->(c) }
+        OPTIONAL MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:DEVELOPS]->(c)
+        WITH total_students, c.competence_id AS id, c.competence_title AS title, "Competence" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS percentage
+        UNION ALL
+        MATCH (sk:Skill)
+        WHERE EXISTS { (:Learning_Task)-[:PRACTICES]->(sk) }
+        OPTIONAL MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:PRACTICES]->(sk)
+        WITH total_students, sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS percentage
+        UNION ALL
+        MATCH (k:Knowledge)
+        WHERE EXISTS { (:Learning_Task)-[:APPLIES]->(k) }
+        OPTIONAL MATCH (st:Student)-[:ATTEMPTED]->(:Learning_Task)-[:APPLIES]->(k)
+        WITH total_students, k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type, count(DISTINCT st) AS student_count
+        RETURN id, title, type,
+               CASE WHEN total_students > 0 THEN round((toFloat(student_count) / total_students) * 100, 2) ELSE 0.0 END AS percentage
       }
-      RETURN id, title, type, percentage 
-      ORDER BY type, percentage DESC
+      RETURN id, title, type, percentage
+      ORDER BY type ASC, percentage DESC
 
   - id: "4.03"
+    note: "Total session time (in minutes, computed from TACKLED start_time and end_time) spent on tasks training each Competence, Skill, or Knowledge element."
     query: |
       CALL () {
-          MATCH (:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)-[:DEVELOPS]->(c:Competence)
-          RETURN c.competence_id AS id, c.competence_title AS title, "Competence" AS type, sum(toInteger(t.time_spent)) AS total_time
-          UNION ALL
-          MATCH (:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill)
-          RETURN sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type, sum(toInteger(t.time_spent)) AS total_time
-          UNION ALL
-          MATCH (:Learning_Session)-[t:TACKLED]->(lt:Learning_Task)-[:APPLIES]->(k:Knowledge)
-          RETURN k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type, sum(toInteger(t.time_spent)) AS total_time
+        MATCH (:Learning_Session)-[r:TACKLED]->(:Learning_Task)-[:DEVELOPS]->(c:Competence)
+        RETURN c.competence_id AS id, c.competence_title AS title, "Competence" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH (:Learning_Session)-[r:TACKLED]->(:Learning_Task)-[:PRACTICES]->(sk:Skill)
+        RETURN sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
+        UNION ALL
+        MATCH (:Learning_Session)-[r:TACKLED]->(:Learning_Task)-[:APPLIES]->(k:Knowledge)
+        RETURN k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type,
+               sum(toFloat(duration.inSeconds(datetime(replace(toString(r.start_time), ' ', 'T')), datetime(replace(toString(r.end_time), ' ', 'T'))).seconds) / 60.0) AS total_time_minutes
       }
-      RETURN id, title, type, total_time 
-      ORDER BY type, total_time DESC
+      RETURN id, title, type, round(total_time_minutes, 2) AS total_time_minutes
+      ORDER BY type ASC, total_time_minutes DESC
 
   - id: "4.04"
+    note: "Operationalizes 'successful' via pass rate and average relative score (% of max_points) per Competence, Skill, and Knowledge element."
     query: |
       CALL () {
-          MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:DEVELOPS]->(c:Competence)
-          RETURN c.competence_id AS id, c.competence_title AS title, "Competence" AS type, avg(a.score) AS average_score, avg(toInteger(a.passed)) * 100 AS pass_rate_percentage
-          UNION ALL
-          MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill)
-          RETURN sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type, avg(a.score) AS average_score, avg(toInteger(a.passed)) * 100 AS pass_rate_percentage
-          UNION ALL
-          MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:APPLIES]->(k:Knowledge)
-          RETURN k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type, avg(a.score) AS average_score, avg(toInteger(a.passed)) * 100 AS pass_rate_percentage
+        MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:DEVELOPS]->(c:Competence)
+        RETURN c.competence_id AS id, c.competence_title AS title, "Competence" AS type,
+               round(avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill)
+        RETURN sk.skill_id AS id, sk.skill_title AS title, "Skill" AS type,
+               round(avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage
+        UNION ALL
+        MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:APPLIES]->(k:Knowledge)
+        RETURN k.knowledge_id AS id, k.knowledge_title AS title, "Knowledge" AS type,
+               round(avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct,
+               round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage
       }
-      RETURN id, title, type, average_score, pass_rate_percentage 
-      ORDER BY type, pass_rate_percentage DESC
+      RETURN id, title, type, avg_relative_score_pct, pass_rate_percentage
+      ORDER BY type ASC, pass_rate_percentage DESC
 
   - id: "4.05"
     parameters:
-      skill_id: "SDSENG09"
+      skill_id: "SDSDA25"
+    note: "Operationalizes 'earlier vs later tasks' by curriculum sequence (task_class_id and 1-based task_position_in_class parsed from GROUPS.task_sequence) alongside earliest attempt date. Can be adapted for Competence (DEVELOPS) or Knowledge (APPLIES)."
     query: |
       MATCH ()-[a:ATTEMPTED]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill {skill_id: $skill_id})
-      RETURN substring(a.timestamp, 0, 10) AS date, avg(a.score) AS average_score, avg(toInteger(a.passed))*100 AS pass_rate
-      ORDER BY date ASC
+      OPTIONAL MATCH (tc:Task_Class)-[g:GROUPS]->(lt)
+      WITH tc, lt, g.task_sequence AS task_seq,
+           min(toString(date(datetime(replace(toString(a.timestamp), ' ', 'T'))))) AS earliest_attempt_date,
+           round(avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END), 2) AS avg_relative_score_pct,
+           round(avg(CASE WHEN a.passed THEN 100.0 ELSE 0.0 END), 2) AS pass_rate_percentage
+      WITH tc, lt, task_seq, earliest_attempt_date, avg_relative_score_pct, pass_rate_percentage,
+           [x IN split(coalesce(toString(task_seq), ""), ",") | trim(x)] AS seq_list
+      WITH tc, lt, earliest_attempt_date, avg_relative_score_pct, pass_rate_percentage,
+           coalesce(
+             [idx IN range(0, size(seq_list) - 1) WHERE seq_list[idx] = lt.task_id][0] + 1,
+             toInteger(task_seq)
+           ) AS task_position_in_class
+      RETURN tc.task_class_id AS task_class_id,
+             tc.task_class AS task_class,
+             task_position_in_class,
+             lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             earliest_attempt_date,
+             avg_relative_score_pct,
+             pass_rate_percentage
+      ORDER BY task_class_id ASC, task_position_in_class ASC, task_id ASC, earliest_attempt_date ASC
 
   - id: "4.06"
     parameters:
-      skill_id: "SDSM04"
+      skill_id: "SDSDM04"
+    note: "Operationalizes 'had difficulties' as more than one failed attempt OR an average score below 50% of max_points on tasks training the specified skill. Can be adapted for Competence or Knowledge."
     query: |
-      MATCH (s:Student)-[a:ATTEMPTED {passed: false}]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill {skill_id: $skill_id})
-      WITH s, count(a) AS failed_attempts
-      WHERE failed_attempts > 1
-      RETURN s.student_id, s.username, failed_attempts ORDER BY failed_attempts DESC
+      MATCH (s:Student)-[a:ATTEMPTED]->(lt:Learning_Task)-[:PRACTICES]->(sk:Skill {skill_id: $skill_id})
+      WITH s,
+           count(a) AS total_attempts,
+           sum(CASE WHEN NOT a.passed THEN 1 ELSE 0 END) AS failed_attempts,
+           avg(CASE WHEN lt.max_points > 0 THEN (toFloat(a.score) / lt.max_points) * 100 ELSE NULL END) AS avg_relative_score_pct
+      WHERE failed_attempts > 1 OR avg_relative_score_pct < 50.0
+      RETURN s.student_id AS student_id,
+             total_attempts,
+             failed_attempts,
+             round(avg_relative_score_pct, 2) AS avg_relative_score_pct
+      ORDER BY failed_attempts DESC, avg_relative_score_pct ASC
 
   - id: "4.07"
+    note: "Uses PRACTICES.cognitive_process."
     query: |
       MATCH (lt:Learning_Task)-[p:PRACTICES]->(sk:Skill)
-      RETURN sk.skill_id, sk.skill_title, lt.task_id, lt.task_title, p.cognitive_dimension
-      ORDER BY sk.skill_id
-      
-  - id: "4.09"
+      RETURN sk.skill_id AS skill_id,
+             sk.skill_title AS skill_title,
+             lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             p.cognitive_process AS cognitive_process
+      ORDER BY skill_id ASC, task_id ASC
+
+  - id: "4.08"
+    note: "Uses APPLIES.knowledge_dimension."
     query: |
       MATCH (lt:Learning_Task)-[ap:APPLIES]->(k:Knowledge)
-      RETURN k.knowledge_id, k.knowledge_title, lt.task_id, lt.task_title, ap.knowledge_dimension
-      ORDER BY k.knowledge_id
-
+      RETURN k.knowledge_id AS knowledge_id,
+             k.knowledge_title AS knowledge_title,
+             lt.task_id AS task_id,
+             lt.task_title AS task_title,
+             ap.knowledge_dimension AS knowledge_dimension
+      ORDER BY knowledge_id ASC, task_id ASC

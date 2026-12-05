@@ -17,7 +17,7 @@ def build_jupyter_notebook(questions, queries):
     # ==========================================
     intro_markdown = """
 # 4C/ID Schema: Evaluating Competence Questions 
-Welcome to the interactive analytics notebook. This environment allows you to test the Competence Questions (CQs) against the simulated Neo4j graph database. 
+Welcome to the interactive analytics notebook. This environment allows you to test the Competence Questions (CQs) against the Neo4j graph database populated with real course data from Moodle. 
 The Competence Questions cover four areas: (1) general course analytics, (2) individual student tracking, (3)
 4C/ID component analysis, and (4) competence acquisition.
 

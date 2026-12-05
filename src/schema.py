@@ -206,9 +206,9 @@ class FINISHED(BaseModel):
     finished_id             : str
     student_id              : str = Field(..., validation_alias="source_id")
     task_id                 : str = Field(..., validation_alias="target_id")       
-    completion_time         : str
+    completion_time         : datetime
     completion_type         : str
-    score                   : float
+    score                   : float | None = None
   
     
 class ATTEMPTED(BaseModel):
@@ -216,7 +216,7 @@ class ATTEMPTED(BaseModel):
     source_label            : ClassVar[str] = "Student"
     target_label            : ClassVar[str] = "Learning_Task"
     attempted_id            : str
-    timestamp               : str
+    timestamp               : datetime
     score                   : float
     passed                  : bool
     student_response        : str 
@@ -232,7 +232,7 @@ class COMPLETED(BaseModel):
     completed_id            : str
     student_id              : str = Field(..., validation_alias="source_id")
     practice_id             : str = Field(..., validation_alias="target_id")       
-    completion_time         : str
+    completion_time         : datetime
     completion_type         : str
     score                   : float    
 

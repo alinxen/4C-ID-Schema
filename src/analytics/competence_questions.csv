@@ -30,7 +30,7 @@ Question_ID;Question
 2.03;With which content did the student spend the most time on?
 2.04;Which tasks did the student attempt to solve?
 2.05;For which tasks did the student submit a written answer?
-2.06;With tasks did the student solve on the first attempt?
+2.06;Which tasks did the student solve on the first attempt?
 2.07;Which competences / skills / knowledge elements does a student possess?
 2.08;How long did the student spend on a task?
 2.09;Which tasks did the student attempt to solve multiple times?
@@ -62,4 +62,4 @@ Question_ID;Question
 4.05;Were better results achieved in later tasks requiring a competence / a skill / a knowledge element than in earlier tasks?
 4.06;Which students had difficulties with a competence / a skill / a knowledge element?
 4.07;Which cognitive processes are required in which tasks regarding a skill?
-4.09;In which knowledge dimension is a knowledge element required in which tasks?
+4.08;In which knowledge dimension is a knowledge element required in which tasks?
